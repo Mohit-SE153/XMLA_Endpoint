@@ -1,0 +1,32 @@
+# Virtual environment directories
+new-venv/
+xmla-new-venv/
+.venv/
+venv/
+
+# Python cache/bytecode files
+__pycache__/
+*.pyc
+*.pyo
+*~
+
+# Environment variable and config files
+.env
+requirements.txt  # <-- Uncomment this if you DON'T want to push requirements.txt
+.streamlit/
+*.log
+
+# IDE-specific files (e.g., VS Code, PyCharm)
+.vscode/
+.idea/
+
+# OS-specific junk files
+.DS_Store
+Thumbs.db
+
+# Exclude backup/data/large files and generated artifacts
+Codes Backup/
+Process.docx
+P&L.pbi
+
+# Exclude anything else you don’t want in Git here
