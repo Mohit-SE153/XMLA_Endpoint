@@ -1,281 +1,282 @@
-# questions/question_1.py
-# This file is dedicated to solving Question 1.
-# It contains the logic to connect to the XMLA endpoint,
-# fetch the necessary data, and process it to return a result.
-
-import pandas as pd
-import msal
-import uuid
-from datetime import datetime, timedelta
 import os
-import sys
-import platform
-from pathlib import Path
-from urllib.parse import quote_plus
-import clr
 import re
+import numpy as np
+import pandas as pd
+import requests
+import msal
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
-# Load environment variables from .env file in the parent directory
-load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
+load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-# ----------------------------------------------------------------------
-# Ensure parent folder is in sys.path so we can import from utils
-# ----------------------------------------------------------------------
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from utils.date_parser import parse_date_filter
-
-# ----------------------------------------------------------------------
-# 0. DIRECTLY LOAD THE ADOMD.NET DLL using pythonnet
-# ----------------------------------------------------------------------
-try:
-    dll_dir_path = Path(
-        r'C:\Windows\Microsoft.NET\assembly\GAC_MSIL\Microsoft.AnalysisServices.AdomdClient\v4.0_15.0.0.0__89845dcd8080cc91')
-    dll_file_path = dll_dir_path / 'Microsoft.AnalysisServices.AdomdClient.dll'
-
-    python_arch = platform.architecture()[0]
-
-    if not dll_file_path.exists():
-        print(f"Error: The DLL file was not found at the specified path:\n{dll_file_path}")
-        raise FileNotFoundError("ADOMD.NET DLL not found.")
-
-    if sys.version_info >= (3, 8):
-        os.add_dll_directory(str(dll_dir_path))
-    else:
-        print("Warning: os.add_dll_directory() is not available for this Python version.")
-
-    print(f"Attempting to load assembly from: {dll_file_path}")
-
-    clr.AddReference(str(dll_file_path))
-    from Microsoft.AnalysisServices.AdomdClient import AdomdConnection, AdomdCommand, AdomdDataReader
-    from System import DateTime as DotNetDateTime
-
-    print("Successfully imported AdomdConnection.")
-
-except ImportError as e:
-    raise ImportError("The 'pythonnet' library is not installed.") from e
-except Exception as e:
-    raise Exception(f"Failed to load the AdomdClient DLL: {e}") from e
-
-# ----------------------------------------------------------------------
-# 1. Configuration (Updated for XMLA Endpoint)
-# ----------------------------------------------------------------------
 TENANT_ID = os.getenv("TENANT_ID")
 CLIENT_ID = os.getenv("CLIENT_ID")
 CLIENT_SECRET = os.getenv("CLIENT_SECRET")
-WORKSPACE_NAME = os.getenv("WORKSPACE_NAME")
-DATASET_NAME = os.getenv("DATASET_NAME")
+WORKSPACE_ID = os.getenv("WORKSPACE_ID")
+DATASET_ID = os.getenv("DATASET_ID")
 
-if not all([TENANT_ID, CLIENT_ID, CLIENT_SECRET, WORKSPACE_NAME, DATASET_NAME]):
-    raise ValueError("Missing one or more required environment variables. Please check your .env file.")
+if not all([TENANT_ID, CLIENT_ID, CLIENT_SECRET, WORKSPACE_ID, DATASET_ID]):
+    raise ValueError("Missing required environment variables in .env")
 
 AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID}"
+SCOPE = ["https://analysis.windows.net/powerbi/api/.default"]
 
-SCOPES_SP = ["https://analysis.windows.net/powerbi/api/.default"]
-
-XMLA_ENDPOINT = f"powerbi://api.powerbi.com/v1.0/myorg/{WORKSPACE_NAME}"
-
-# Mapping of natural language column references → dataset column names
 DYNAMIC_COLUMNS = {
-    'Client': 'FinalCustomerName',
-    'Company_Code': 'Company_Code',
-    'Segment': 'Segment'
+    "Client": "FinalCustomerName",
+    "Segment": "Segment",
+    "BU": "Exec DG",
+    "DU": "Exec DU",
 }
 
-REVENUE_GROUP1 = ["ONSITE", "OFFSHORE", "INDIRECT REVENUE"]
-COST_GROUP1 = [
+REVENUE_GROUP1 = [x.upper() for x in ["ONSITE", "OFFSHORE", "INDIRECT REVENUE"]]
+COST_GROUP1 = [x.upper() for x in [
     "Direct Expense", "OWN OVERHEADS", "Indirect Expense",
-    "Project Level Depreciation", "Direct Expense - DU Block Seats Allocation",
-    "Direct Expense - DU Pool Allocation", "Establishment Expenses"
-]
+    "Project Level Depreciation", "Direct Expense - DU Seat Allocation",
+    "Direct Expense - DU Pool Allocation", "Establishment Expenses",
+]]
+
+_sp_token_cache = {"token": None, "expires_on": 0}
 
 
-# ----------------------------------------------------------------------
-# 2. Authentication Logic
-# ----------------------------------------------------------------------
 def init_msal_app():
     return msal.ConfidentialClientApplication(
-        CLIENT_ID,
-        authority=AUTHORITY,
-        client_credential=CLIENT_SECRET
+        CLIENT_ID, authority=AUTHORITY, client_credential=CLIENT_SECRET
     )
 
 
 def get_service_principal_token():
+    global _sp_token_cache
+    now = int(datetime.utcnow().timestamp())
+    if _sp_token_cache["token"] and _sp_token_cache["expires_on"] > now:
+        return _sp_token_cache["token"]
     app = init_msal_app()
-    try:
-        result = app.acquire_token_for_client(scopes=SCOPES_SP)
-        if "access_token" in result:
-            return result["access_token"]
-        else:
-            print(f"Service principal token acquisition failed: {result.get('error_description', 'Unknown error')}")
-            return None
-    except Exception as e:
-        print(f"Service principal token acquisition error: {e}")
-        return None
+    result = app.acquire_token_for_client(scopes=SCOPE)
+    if "access_token" in result:
+        _sp_token_cache["token"] = result["access_token"]
+        _sp_token_cache["expires_on"] = int(result.get("expires_on", 0))
+        return result["access_token"]
+    else:
+        raise Exception(f"Token acquisition failed: {result}")
 
 
-# ----------------------------------------------------------------------
-# 3. Data via Power BI XMLA Endpoint - FETCH ONLY
-# ----------------------------------------------------------------------
-def get_raw_powerbi_data(access_token, summarize_by, start_date=None, end_date=None):
-    conn = None
-    reader = None
-    try:
-        encoded_token = quote_plus(access_token)
-        conn_string = (
-            f"Provider=MSOLAP;Data Source={XMLA_ENDPOINT};"
-            f"Initial Catalog={DATASET_NAME};"
-            f"Password={encoded_token};"
-            f"Connect Timeout=30;"
-        )
-        conn = AdomdConnection(conn_string)
-        conn.Open()
-
-        dax_column_name = DYNAMIC_COLUMNS.get(summarize_by)
-        if not dax_column_name:
-            print(f"Error: No mapping found for column '{summarize_by}' in DYNAMIC_COLUMNS.")
-            return pd.DataFrame()
-
-        dynamic_column_dax = f"'P&L_Combined'[{dax_column_name}]"
-
-        # Correct DAX query to filter the rows directly.
-        dax_query = f"""
-            EVALUATE
-            VAR DateFilter =
-                FILTER(
-                    'P&L_Combined',
-                    'P&L_Combined'[Month] >= DATE({start_date.year}, {start_date.month}, {start_date.day}) &&
-                    'P&L_Combined'[Month] <= DATE({end_date.year}, {end_date.month}, {end_date.day})
-                )
-            RETURN
-            SUMMARIZECOLUMNS(
-                'P&L_Combined'[Month],
-                'P&L_Combined'[Group1],
-                {dynamic_column_dax},
-                DateFilter,
-                "Amount in USD", SUM('P&L_Combined'[Amount in USD])
-            )
-            """
-
-        cmd = AdomdCommand(dax_query, conn)
-        reader = cmd.ExecuteReader()
-
-        clean_columns = ['Month', 'Group1', dax_column_name, 'Amount in USD']
-
-        data = []
-        while reader.Read():
-            row = []
-            for i in range(reader.FieldCount):
-                value = reader.GetValue(i)
-                if isinstance(value, DotNetDateTime):
-                    value = datetime(value.Year, value.Month, value.Day,
-                                     value.Hour, value.Minute, value.Second,
-                                     value.Millisecond * 1000)
-                row.append(value)
-            data.append(row)
-
-        df_raw = pd.DataFrame(data, columns=clean_columns)
-
-        if 'Month' in df_raw.columns:
-            df_raw['Month'] = pd.to_datetime(df_raw['Month'])
-
-        return df_raw
-
-    except Exception as e:
-        print(f"XMLA connection or data fetching error: {e}")
-        return pd.DataFrame()
-    finally:
-        if reader:
-            reader.Close()
-        if conn:
-            conn.Close()
-            conn.Dispose()
+def run_dax_query(dax_query: str):
+    token = get_service_principal_token()
+    url = f"https://api.powerbi.com/v1.0/myorg/groups/{WORKSPACE_ID}/datasets/{DATASET_ID}/executeQueries"
+    resp = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        json={"queries": [{"query": dax_query}]},
+    )
+    if resp.status_code != 200:
+        raise Exception(f"DAX execution failed: {resp.status_code} - {resp.text}")
+    result = resp.json()
+    tables = result.get("results", [])[0].get("tables", [])
+    if not tables:
+        return [], []
+    table = tables[0]
+    if "rows" not in table or not table["rows"]:
+        return [], []
+    rows = table["rows"]
+    columns = list(rows[0].keys())
+    row_values = [[r.get(col) for col in columns] for r in rows]
+    return columns, row_values
 
 
-# ----------------------------------------------------------------------
-# 4. Calculation Function
-# ----------------------------------------------------------------------
-def calculate_cm_percentage(df_raw, summarize_by, cm_threshold):
+def clean_column_names(columns):
+    cleaned = []
+    for c in columns:
+        c = c.replace("P&L_Combined[", "").replace("]", "")
+        c = c.lstrip("[")
+        cleaned.append(c.upper().strip())
+    return cleaned
+
+
+def process_raw_data(df_raw, group_by_column):
     if df_raw.empty:
         return pd.DataFrame()
 
-    df1_revenue = df_raw[df_raw['Group1'].isin(REVENUE_GROUP1)].copy()
-    df_column_name = DYNAMIC_COLUMNS.get(summarize_by)
+    df_processed = df_raw.copy()
+    df_processed.columns = clean_column_names(df_processed.columns)
 
-    if not df_column_name or df_column_name not in df_raw.columns:
+    if "MONTH" in df_processed.columns and pd.api.types.is_numeric_dtype(df_processed["MONTH"]):
+        df_processed["MONTH"] = pd.to_datetime(
+            df_processed["MONTH"], unit="ms", errors="coerce"
+        )
+
+    if "GROUP1" in df_processed.columns:
+        df_processed["GROUP1"] = df_processed["GROUP1"].str.upper().str.strip()
+
+    df1 = df_processed[df_processed["GROUP1"].isin(REVENUE_GROUP1)].copy()
+
+    if "AMOUNT IN USD" not in df1.columns:
+        raise KeyError("'Amount in USD' column missing in the data.")
+
+    df_revenue = df1.groupby(group_by_column).agg({"AMOUNT IN USD": "sum"}).rename(
+        columns={"AMOUNT IN USD": "REVENUE"}
+    )
+    df_revenue = df_revenue.reset_index()
+
+    df2 = df_processed[df_processed["GROUP1"].isin(COST_GROUP1)].copy()
+
+    df_cost = (
+        df2.groupby(group_by_column)
+        .agg({"AMOUNT IN USD": "sum"})
+        .rename(columns={"AMOUNT IN USD": "COST"})
+        .reset_index()
+    )
+
+    final = pd.merge(df_revenue, df_cost, on=group_by_column, how="outer")
+
+    if "MONTH" in final.columns:
+        final["MONTH"] = pd.to_datetime(final["MONTH"], errors="coerce")
+
+    final[["REVENUE", "COST"]] = final[["REVENUE", "COST"]].fillna(0)
+
+    final["CM%"] = np.where(
+        final["REVENUE"] != 0, ((final["REVENUE"] - final["COST"]) / final["REVENUE"]) * 100, 0
+    )
+
+    if "MONTH" in final.columns:
+        final["MONTH"] = final["MONTH"].dt.strftime("%b-%Y")
+
+    final["REVENUE"] = final["REVENUE"].round(2).apply(lambda x: f"${x:,.2f}")
+    final["COST"] = final["COST"].round(2).apply(lambda x: f"${x:,.2f}")
+    final["CM%"] = final["CM%"].round(2).apply(lambda x: f"{x:.2f}%")
+
+    return final
+
+
+def get_last_6_months_labels():
+    today = datetime.now()
+    months = []
+    for i in range(6):
+        month_dt = (today.replace(day=1) - pd.DateOffset(months=i)).to_pydatetime()
+        months.append(month_dt.strftime("%b-%Y"))
+    return months[::-1]
+
+
+def get_bar_chart_last_6_months():
+    last_6_months = get_last_6_months_labels()
+    start_date = (datetime.now().replace(day=1) - pd.DateOffset(months=5)).to_pydatetime()
+    end_date = datetime.now()
+
+    dax = f"""
+    EVALUATE
+    VAR DateFilter =
+        FILTER(
+            'P&L_Combined',
+            'P&L_Combined'[Month] >= DATE({start_date.year},{start_date.month},{start_date.day}) &&
+            'P&L_Combined'[Month] <= DATE({end_date.year},{end_date.month},{end_date.day})
+        )
+    RETURN
+    SUMMARIZECOLUMNS(
+        'P&L_Combined'[Month],
+        'P&L_Combined'[Group1],
+        DateFilter,
+        "Amount in USD", SUM('P&L_Combined'[Amount in USD])
+    )
+    """
+    cols, rows = run_dax_query(dax)
+    if not rows:
         return pd.DataFrame()
 
-    df2_revenue_agg = df1_revenue.groupby(['Month', df_column_name]).agg(
-        Revenue=('Amount in USD', 'sum')
-    ).reset_index()
+    df = pd.DataFrame(rows, columns=cols)
 
-    df3_cost = df_raw[df_raw['Group1'].isin(COST_GROUP1)].copy()
-    df4_cost_agg = df3_cost.groupby(['Month', df_column_name]).agg(
-        Cost=('Amount in USD', 'sum')
-    ).reset_index()
+    for col_name in df.columns:
+        normalized = col_name.replace("[", "").replace("]", "").strip().upper()
+        if normalized == "AMOUNT IN USD" and col_name != "Amount in USD":
+            df.rename(columns={col_name: "Amount in USD"}, inplace=True)
 
-    final_df = pd.merge(df2_revenue_agg, df4_cost_agg,
-                        on=['Month', df_column_name], how='inner')
-    final_df['CM%'] = ((final_df['Revenue'] - final_df['Cost']) / final_df['Revenue']) * 100
+    df.columns = clean_column_names(df.columns)
 
-    # Apply the CM% threshold filter on the final dataframe
-    final_df = final_df[final_df['CM%'] < cm_threshold]
+    df_processed = df.copy()
+    df_processed["MONTH"] = pd.to_datetime(df_processed["MONTH"], errors="coerce").dt.strftime("%b-%Y")
 
-    final_df = final_df[['Month', df_column_name, 'Revenue', 'Cost', 'CM%']]
-    return final_df
+    df1 = df_processed[df_processed["GROUP1"].isin(REVENUE_GROUP1)].copy()
+    df_revenue = df1.groupby("MONTH").agg(REVENUE=("AMOUNT IN USD", "sum")).reset_index()
+
+    df2 = df_processed[df_processed["GROUP1"].isin(COST_GROUP1)].copy()
+    df_cost = df2.groupby("MONTH").agg(COST=("AMOUNT IN USD", "sum")).reset_index()
+
+    final = pd.merge(df_revenue, df_cost, on="MONTH", how="outer").fillna(0)
+    final = final[final["MONTH"].isin(last_6_months)]
+    final = final.rename(columns={"MONTH": "Month", "REVENUE": "Revenue", "COST": "Cost"})
+
+    final["Revenue"] = final["Revenue"].round(2)
+    final["Cost"] = final["Cost"].round(2)
+
+    return final
 
 
-# ----------------------------------------------------------------------
-# 5. Main function to be called by app.py
-# ----------------------------------------------------------------------
-def get_result(user_query, start_date=None, end_date=None) -> pd.DataFrame or str:
-    try:
-        if isinstance(user_query, dict):
-            input_string = user_query.get("question", "")
-        else:
-            input_string = user_query
+def get_result(user_query, start_date=None, end_date=None, summarize_by="Client"):
+    if start_date is None or end_date is None:
+        today = datetime.now()
+        first_day_this_month = today.replace(day=1)
+        end_date = first_day_this_month - timedelta(days=1)
+        start_date = end_date.replace(day=1)
 
-        summarize_by = "Client"
-        cm_threshold = 30
+    thresh = 30
+    lower = user_query.lower()
+    match = re.search(r"cm\s*(?:less than|below|under)\s*(\d+)%", lower)
+    if match:
+        thresh = int(match.group(1))
 
-        lower_query = input_string.lower()
+    col = DYNAMIC_COLUMNS.get(summarize_by, "FINALCUSTOMERNAME")
 
-        for column_key in DYNAMIC_COLUMNS.keys():
-            if column_key.lower() in lower_query or column_key.lower().replace("_", "") in lower_query:
-                summarize_by = column_key
-                break
+    dax = f"""
+    EVALUATE
+    VAR DateFilter =
+        FILTER(
+            'P&L_Combined',
+            'P&L_Combined'[Month] >= DATE({start_date.year},{start_date.month},{start_date.day}) &&
+            'P&L_Combined'[Month] <= DATE({end_date.year},{end_date.month},{end_date.day})
+        )
+    RETURN
+    SUMMARIZECOLUMNS(
+        'P&L_Combined'[Month],
+        'P&L_Combined'[Group1],
+        'P&L_Combined'[{col}],
+        DateFilter,
+        "Amount in USD", SUM('P&L_Combined'[Amount in USD])
+    )
+    """
 
-        match = re.search(r'cm\s*(?:less than|below|under)\s*(\d+)%', lower_query)
-        if match:
-            cm_threshold = int(match.group(1))
+    cols, rows = run_dax_query(dax)
+    if not rows:
+        return "No data retrieved."
 
-        sp_access_token = get_service_principal_token()
-        if not sp_access_token:
-            return "Could not obtain Service Principal token. Please check your credentials and network connection."
+    df = pd.DataFrame(rows, columns=cols)
 
-        # Pass start_date and end_date to the data fetching function
-        raw_df = get_raw_powerbi_data(sp_access_token, summarize_by, start_date, end_date)
-        if raw_df.empty:
-            return "No data retrieved from the Power BI dataset. Please check the dataset name and XMLA endpoint."
+    for col_name in df.columns:
+        normalized = col_name.replace("[", "").replace("]", "").strip().upper()
+        if normalized == "AMOUNT IN USD" and col_name != "Amount in USD":
+            df.rename(columns={col_name: "Amount in USD"}, inplace=True)
 
-        # --- CORRECT DEBUGGING LINE ---
-        print("-" * 50)
-        print("Debugging: Raw DataFrame from Power BI")
-        print(f"Number of rows: {len(raw_df)}")
-        if 'Month' in raw_df.columns:
-            print(
-                f"Date range: {raw_df['Month'].min().strftime('%Y-%m-%d')} to {raw_df['Month'].max().strftime('%Y-%m-%d')}")
-        print("-" * 50)
-        # -------------------------------
+    df.columns = clean_column_names(df.columns)
 
-        # The calculation function no longer needs date parameters as filtering is done in the DAX query
-        summarized_df = calculate_cm_percentage(raw_df, summarize_by, cm_threshold)
+    full_df = process_raw_data(df, ["MONTH", col.upper()])
+    filtered_df = full_df[full_df["CM%"].apply(lambda x: float(x.replace("%", ""))) < thresh]
 
-        if summarized_df.empty:
-            return "No data was found that matched the specified criteria."
-        else:
-            return summarized_df
+    def parse_currency(x):
+        return float(x.replace("$", "").replace(",", "")) if isinstance(x, str) else 0
 
-    except Exception as e:
-        return f"An unexpected error occurred: {e}"
+    total_revenue = filtered_df["REVENUE"].map(parse_currency).sum()
+    total_cost = filtered_df["COST"].map(parse_currency).sum()
+    net_margin = ((total_revenue - total_cost) / total_revenue) if total_revenue else 0
+
+    total_revenue_unfiltered = df[df["GROUP1"].isin(REVENUE_GROUP1)]["AMOUNT IN USD"].sum()
+
+    chart_df = get_bar_chart_last_6_months()
+
+    return {
+        "dataframe": filtered_df,
+        "total_revenue": total_revenue,
+        "total_cost": total_cost,
+        "net_margin": net_margin,
+        "total_revenue_unfiltered_cm": total_revenue_unfiltered,
+        "bar_chart_data": chart_df if not chart_df.empty else pd.DataFrame(),
+    }
+
+
+if __name__ == "__main__":
+    print("done")
