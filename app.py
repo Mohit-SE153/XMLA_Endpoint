@@ -27,6 +27,17 @@ st.markdown("""
     .stTextInput > div > div > input { background-color: #1e1e1e; color: #ddd; border-radius: 8px; border: 1px solid #444; }
     .stButton > button { background-color: #3b3b3b; color: #ddd; border-radius: 8px; border: 1px solid #555; }
     h1, h2, h3 { color: #fff; }
+
+    /* Increase font size of tab labels */
+    .stTabs [data-baseweb="tab-list"] button [data-testid="stMarkdownContainer"] p {
+        font-size: 1rem;
+        font-weight: bold;
+    }
+
+    /* Reduce margin below KPIs */
+    .stMarkdown h2 {
+        margin-top: 0.5rem;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -36,13 +47,6 @@ def parse_money(value):
     elif pd.notnull(value):
         return float(value)
     return 0.0
-
-top_n_map = {
-    "By Client": 5,
-    "By Segment": 3,
-    "By BU": 5,
-    "By DU": 5
-}
 
 def main():
     st.title("Question Answering System")
@@ -61,6 +65,8 @@ def main():
         st.session_state['start_date'] = None
     if 'end_date' not in st.session_state:
         st.session_state['end_date'] = None
+    if 'cm_threshold' not in st.session_state:
+        st.session_state['cm_threshold'] = None
 
     with st.form('query_form'):
         query = st.text_input('Enter your question', value='Show clients with CM less than 20% in last 3 months')
@@ -70,6 +76,13 @@ def main():
         st.session_state['error_message'] = None
         st.session_state['tab_dataframes'] = {}
         st.session_state['tab_charts'] = {}
+
+        # Extract CM% threshold from query
+        cm_threshold = None
+        match = re.search(r'(\d+)%', query.lower())
+        if match:
+            cm_threshold = int(match.group(1))
+        st.session_state['cm_threshold'] = cm_threshold
 
         module_name = get_matching_file(query)
         if not module_name:
@@ -84,18 +97,15 @@ def main():
             return
 
         start_date, end_date = date_parser.parse_date_filter(query)
+
         tab_data = {}
         tab_charts = {}
 
-        # Tabs expected
-        tab_keys = ['By Client', 'By Segment', 'By BU', 'By DU']
-
-        for key in tab_keys:
-            summarize_by = key.split("By ")[1]  # e.g. Client, Segment, BU, DU
-            result = get_result(query, start_date, end_date, summarize_by)
+        for label, dim in [('By Client', 'Client'), ('By Segment', 'Segment'), ('By BU', 'BU'), ('By DU', 'DU')]:
+            result = get_result(query, start_date, end_date, dim)
             if isinstance(result, dict):
-                tab_data[key] = result.get('dataframe', pd.DataFrame())
-                tab_charts[key] = result.get('bar_chart', result.get('bar_chart_data', pd.DataFrame()))
+                tab_data[label] = result.get('dataframe', pd.DataFrame())
+                tab_charts[label] = result.get('bar_chart_data', pd.DataFrame())
             else:
                 st.error(result)
                 return
@@ -108,7 +118,8 @@ def main():
 
     if st.session_state.get('show_results', False):
         if st.session_state['start_date'] and st.session_state['end_date']:
-            st.write(f"Applied time range: {st.session_state['start_date'].strftime('%d-%b-%Y')} → {st.session_state['end_date'].strftime('%d-%b-%Y')}")
+            st.write(
+                f'Applied time range: {st.session_state["start_date"].strftime("%d-%b-%Y")} → {st.session_state["end_date"].strftime("%d-%b-%Y")}')
 
         tabs = st.tabs(list(st.session_state['tab_dataframes'].keys()))
         for tab, key in zip(tabs, st.session_state['tab_dataframes'].keys()):
@@ -116,83 +127,120 @@ def main():
                 df = st.session_state['tab_dataframes'][key]
 
                 if df.empty:
-                    st.info(f"No data to display for {key}")
+                    st.info(f'No data for {key}')
                     continue
 
                 total_revenue = sum(parse_money(val) for val in df['REVENUE'])
                 total_cost = sum(parse_money(val) for val in df['COST'])
                 net_margin = (total_revenue - total_cost) / total_revenue if total_revenue else 0.0
 
-                chart = st.session_state['tab_charts'].get(key)
-                unfiltered_revenue = sum(chart['Revenue']) if chart is not None and not chart.empty else 0.0
+                chart_data = st.session_state['tab_charts'].get(key)
+                # Correctly calculate unfiltered revenue from the chart data for the time frame
+                unfiltered_revenue = sum(
+                    chart_data['Revenue']) if chart_data is not None and not chart_data.empty else 0.0
 
                 c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Total Revenue (Filtered)", f"${total_revenue:,.2f}")
-                c2.metric("Total Cost (Filtered)", f"${total_cost:,.2f}")
-                c3.metric("Net Margin %", f"{net_margin*100:.2f}%")
-                c4.metric("Total Revenue for Time Frame (Unfiltered)", f"${unfiltered_revenue:,.2f}")
+                c1.metric('Total Revenue (Filtered)', f'${total_revenue:,.2f}')
+                c2.metric('Total Cost (Filtered)', f'${total_cost:,.2f}')
+                c3.metric('Net Margin %', f'{net_margin * 100:.2f}%')
+                c4.metric('Total Revenue for Time Frame (Unfiltered)', f'${unfiltered_revenue:,.2f}')
 
-                st.markdown("<br>", unsafe_allow_html=True)
-                st.markdown("---")
-                st.markdown("## Insights")
+                st.markdown('<br>', unsafe_allow_html=True)
+                st.markdown('---')
+                st.markdown('## Insights')
 
-                # Determine grouping column dynamically
-                known_cols = {"MONTH", "REVENUE", "COST", "CM%"}
-                dimension_cols = [c for c in df.columns if c.upper() not in known_cols]
-                group_col = dimension_cols[0] if dimension_cols else None
+                # Get the name of the dimension column
+                dimension_column = df.columns[1]
+                dimension_label = key.replace("By ", "")
 
-                top_n_map = {
-                    "By Client": 5,
-                    "By Segment": 3,
-                    "By BU": 5,
-                    "By DU": 5
-                }
-                top_n = top_n_map.get(key, 5)
+                # Sort the dataframe by revenue to get the top entries
+                df['REVENUE_TEMP'] = df['REVENUE'].apply(parse_money)
+                df_sorted = df.sort_values(by='REVENUE_TEMP', ascending=False)
+                df.drop(columns=['REVENUE_TEMP'], inplace=True)
 
-                if group_col and group_col in df.columns:
-                    top_revenue = (
-                        df.groupby(group_col)['REVENUE']
-                        .apply(lambda s: s.map(parse_money).sum())
-                        .sort_values(ascending=False)
-                        .head(top_n)
-                    )
-                    st.markdown(f"#### Top {top_n} {group_col.replace('_', ' ')}s by Revenue")
-                    for i, (name, rev) in enumerate(top_revenue.items(), 1):
-                        st.write(f"{i}. {name}: ${rev:,.2f}")
+                # --- NEW INSIGHTS ---
+                # Fix: Use the `df` DataFrame for these calculations
+                total_count = df[dimension_column].nunique()
+                below_threshold_count = 0
+                below_threshold_percentage = 0.0
+
+                if st.session_state['cm_threshold'] is not None and not df.empty:
+                    df['CM_Percent'] = (df['REVENUE'].apply(parse_money) - df['COST'].apply(parse_money)) / df[
+                        'REVENUE'].apply(parse_money) * 100
+
+                    below_threshold_df = df[df['CM_Percent'] < st.session_state['cm_threshold']]
+                    below_threshold_count = below_threshold_df[dimension_column].nunique()
+
+                    if total_count > 0:
+                        below_threshold_percentage = (below_threshold_count / total_count) * 100
+
+                st.markdown("### Additional Insights")
+                c5, c6, c7 = st.columns(3)
+                c5.metric(f"Total No of {dimension_label}s", total_count)
+                c6.metric(f"No of {dimension_label}s Below CM%", below_threshold_count)
+                c7.metric(f"% of {dimension_label}s Below CM%", f"{below_threshold_percentage:.2f}%")
+                st.markdown('<br>', unsafe_allow_html=True)
+                # --- END OF NEW INSIGHTS ---
+
+                # Get top entries and dynamically determine the count
+                if key == 'By Client':
+                    top_n = min(5, len(df_sorted))
+                elif key == 'By Segment':
+                    top_n = min(3, len(df_sorted))
+                else:  # BU and DU
+                    top_n = min(5, len(df_sorted))
+
+                top_items = df_sorted.head(top_n)
+
+                if not top_items.empty:
+                    st.write(f'The top {top_n} {key.replace("By ", "")}s by revenue are:')
+                    for index, row in top_items.iterrows():
+                        # Get the month from the first column if it exists and is a datetime object
+                        month_info = ""
+                        if 'Month' in df.columns:
+                            try:
+                                month_value = row['Month']
+                                if isinstance(month_value, datetime):
+                                    month_info = f' (as of {month_value.strftime("%B %Y")})'
+                            except (ValueError, KeyError):
+                                pass
+
+                        st.write(f'**{row[dimension_column]}**: ${parse_money(row["REVENUE"]):,.2f}{month_info}')
                 else:
-                    st.info("No group column found for insights.")
+                    st.write(f"No top {top_n} {key.replace('By ', '')}s to display.")
 
-                # Additional Insight: % change in Revenue and Cost from previous to last month
-                if chart is not None and not chart.empty:
-                    cdf = chart.copy()
-                    cdf = cdf.sort_values('Month')
-                    rev_values = cdf['Revenue'].values
-                    cost_values = cdf['Cost'].values
+                # --- MAY TO JUNE % CHANGE INSIGHT ---
+                if chart_data is not None and not chart_data.empty:
+                    may_june = chart_data[chart_data['Month'].isin(['May-2025', 'Jun-2025'])]
+                    if len(may_june) == 2:
+                        may_row = may_june[may_june['Month'] == 'May-2025'].iloc[0]
+                        june_row = may_june[may_june['Month'] == 'Jun-2025'].iloc[0]
+                        if may_row['Revenue'] != 0:
+                            rev_percent_change = ((june_row['Revenue'] - may_row['Revenue']) / may_row['Revenue']) * 100
+                        else:
+                            rev_percent_change = 0.0
+                        if may_row['Cost'] != 0:
+                            cost_percent_change = ((june_row['Cost'] - may_row['Cost']) / may_row['Cost']) * 100
+                        else:
+                            cost_percent_change = 0.0
 
-                    if len(rev_values) >= 2 and rev_values[-2] != 0:
-                        rev_change = ((rev_values[-1] - rev_values[-2]) / rev_values[-2]) * 100
+                        rev_sign = '+' if rev_percent_change >= 0 else ''
+                        cost_sign = '+' if cost_percent_change >= 0 else ''
+                        st.markdown(f"**% Change in Revenue (May→June 2025):** {rev_sign}{rev_percent_change:.2f}%")
+                        st.markdown(f"**% Change in Cost (May→June 2025):** {cost_sign}{cost_percent_change:.2f}%")
                     else:
-                        rev_change = 0.0
+                        st.markdown('_No May 2025 or June 2025 data for change calculation._')
+                # --- END MAY TO JUNE CHANGE INSIGHT ---
 
-                    if len(cost_values) >= 2 and cost_values[-2] != 0:
-                        cost_change = ((cost_values[-1] - cost_values[-2]) / cost_values[-2]) * 100
-                    else:
-                        cost_change = 0.0
-
-                    rev_change_str = f"+{rev_change:.2f}%" if rev_change >= 0 else f"{rev_change:.2f}%"
-                    cost_change_str = f"+{cost_change:.2f}%" if cost_change >= 0 else f"{cost_change:.2f}%"
-
-                    st.markdown("### Monthly Changes")
-                    st.write(f"**Revenue Change (last two months):** {rev_change_str}")
-                    st.write(f"**Cost Change (last two months):** {cost_change_str}")
-
-                st.markdown("<br>", unsafe_allow_html=True)
+                st.markdown('<br>', unsafe_allow_html=True)
                 st.dataframe(df, use_container_width=True)
 
-                st.markdown("<br>", unsafe_allow_html=True)
-                st.markdown("### Revenue and Cost vs Margin % (last 6 months)")
+                st.markdown('<br>', unsafe_allow_html=True)
+                st.markdown('### Revenue and Cost vs Margin % (last 6 months)')
 
+                chart = st.session_state['tab_charts'].get(key)
                 if chart is not None and not chart.empty:
+                    cdf = chart.copy()
                     cdf['Revenue_mn'] = cdf['Revenue'] / 1e6
                     cdf['Cost_mn'] = cdf['Cost'] / 1e6
                     cdf['MarginPercent'] = (cdf['Revenue'] - cdf['Cost']) / cdf['Revenue'] * 100
@@ -229,7 +277,8 @@ def main():
                             overlaying='y',
                             side='right',
                             range=[0, max(cdf['MarginPercent'].max() + 10, 40)],
-                            showgrid=False),
+                            showgrid=False
+                        ),
                         barmode='group',
                         legend=dict(orientation='h', y=1.1, x=0.9, xanchor='right'),
                         margin=dict(l=50, r=50, t=50, b=50),
