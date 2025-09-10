@@ -76,7 +76,7 @@ def get_query_details(user_query):
     return {"summarize_by_column": "Client", "cm_threshold": 30, "time_frame": "all time"}
 
 
-def get_matching_file(question: str) -> str or None:
+def get_matching_file(question: str) -> str | None:
     """
     Analyzes a user's question to determine which question-specific
     file to call.
